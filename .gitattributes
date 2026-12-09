@@ -1,0 +1,3 @@
+# Applied with git apply: CRLF on a Windows checkout would break them, and
+# 0004 keeps the CRLF lines of the ggml.c it patches.
+tools/patches/**/*.patch -text

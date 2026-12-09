@@ -1,9 +1,9 @@
 {
   "manifest_version": 1,
   "id": "ming",
-  "version": "26.10.1",
+  "version": "26.12.1",
   "display_name": "Ming-3.0-tts (offline, voice clone, 7 languages)",
-  "summary": "inclusionAI's Ming-3.0-tts: speaks Chinese, English, Japanese, Korean, German, French and Spanish at 44.1 kHz in the speaker's own voice, cloned from the video, in one of its built-in voices, or in a voice made from a description, with emotion and speed controls. Heavy: a 2.99 GB model downloaded on first use and about 5 GB of memory; on a CPU each second of speech takes about four seconds to make.",
+  "summary": "inclusionAI's Ming-3.0-tts: speaks Chinese, English, Japanese, Korean, German, French and Spanish at 44.1 kHz in the speaker's own voice, cloned from the video, in one of its built-in voices, or in a voice made from a description, with emotion and speed controls. Run on the CPU by audio.cpp; the model, 1.74 GB, downloads on first use. Needs about 2 GB of memory; on a CPU each second of speech takes three to five seconds to make.",
   "author": "Subtitld",
   "homepage": "https://github.com/Subtitld/addon-ming",
   "license": "Apache-2.0 (add-on); MIT (Ming-3.0-tts code and weights)",
@@ -13,7 +13,11 @@
   "platforms": [
     "linux",
     "macos",
-    "windows"
+    "windows",
+    "haiku"
+  ],
+  "haiku_packages": [
+    "python3.14"
   ],
   "tasks": [
     "tts.synthesize"
@@ -97,40 +101,19 @@
   "models": [
     {
       "id": "ming-3.0-tts-0.5b",
-      "display_name": "Ming-3.0-tts (0.5B)",
-      "repo": "inclusionAI/Ming-3.0-tts-0.5B",
-      "revision": "7247f4c94a5b2e987404ed28a5cfec41b1a4ca61",
-      "size_mb": 2860,
+      "display_name": "Ming-3.0-tts (0.5B, Q8), as audio.cpp's GGUF",
+      "repo": "audio-cpp/Ming-3.0-TTS-0.5B-GGUF",
+      "revision": "2eb8d37c7f10672e69c8aa33091baa04c461b66c",
+      "size_mb": 1662,
       "license": "MIT",
       "bundled": false,
       "default": true
     }
   ],
-  "disk_required_mb": 3400,
-  "ram_required_mb": 5120,
+  "disk_required_mb": 2100,
+  "ram_required_mb": 3072,
   "config_schema": {
     "fields": [
-      {
-        "key": "device",
-        "type": "select",
-        "label": "Inference device",
-        "default": "auto",
-        "options": [
-          {
-            "value": "auto",
-            "label": "Automatic (the CPU)"
-          },
-          {
-            "value": "cpu",
-            "label": "CPU"
-          },
-          {
-            "value": "mps",
-            "label": "Apple GPU (MPS), untested"
-          }
-        ],
-        "help": "This build runs on the CPU. The GPU of an Apple Silicon Mac may work but has not been tried. It does not use NVIDIA GPUs."
-      },
       {
         "key": "threads",
         "type": "int",
@@ -139,7 +122,7 @@
         "min": 0,
         "max": 256,
         "step": 1,
-        "help": "0 picks the performance cores on a CPU that also has efficiency cores, else one thread per core. Fewer leaves the computer more responsive while dubbing."
+        "help": "0 picks the performance cores on a CPU that also has efficiency cores, else one thread per core, at most 8. Fewer leaves the computer more responsive while dubbing."
       },
       {
         "key": "emotion",

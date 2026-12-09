@@ -19,10 +19,16 @@ Emotion and speed, pitch and volume are upstream's EMOTION and BASIC tasks.
 They apply to cloned and described voices, which they condition on the
 speaker's timbre alone, as upstream's examples do; and one task at a time,
 so an emotion, when set, wins over the other three.
+
+Each kind becomes a set of audio.cpp request options (the functions at the
+end): a prompt template and its controls, the target language, and whether
+the speaker slot holds the clip's speaker or zeros, as upstream's
+use_spk_emb and use_zero_spk_emb have it.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
 CLONE = 'ming-clone'
@@ -109,6 +115,57 @@ def controls_for(options: dict) -> tuple[str, dict]:
     if (speed, pitch, volume) == (SPEEDS['normal'], LEVELS['normal'], LEVELS['normal']):
         return '', {}
     return 'BASIC', {'speed': speed, 'pitch': pitch, 'volume': volume}
+
+
+# audio.cpp's `ip` template takes the built-in voices its model spec lists,
+# the English ones; the Chinese ones go in as the same instruction written
+# out (upstream's build_structured_instruction), with the `freeform` template.
+AUDIOCPP_IP_VOICES = ('US_Emma', 'US_James', 'UK_George', 'UK_Charlotte')
+_ZH_FIELDS = ('序号', '说话人', '方言', '风格', '语速', '基频', '音量', '情感')
+_BGM_FIELDS = ('Genre', 'Mood', 'Instrument', 'Theme', 'ENV', 'SNR')
+
+
+def ip_instruction(ip: str) -> str:
+    """Upstream's IP caption for a built-in voice, in its Chinese schema."""
+    item = dict(zip(_ZH_FIELDS, (1, 'speaker_1', None, None, None, None, None, None)))
+    item['BGM'] = {key: None for key in _BGM_FIELDS}
+    item['IP'] = ip
+    return json.dumps({'audio_sequence': [item]}, ensure_ascii=False)
+
+
+def built_in_options(voice: Voice, language: str) -> dict:
+    """A built-in voice: no speaker clip, a zero speaker embedding."""
+    options = {'language': language, 'zero_speaker_embedding': 'true'}
+    if voice.ip in AUDIOCPP_IP_VOICES:
+        options.update(template_name='ip', voice_id=voice.ip)
+    else:
+        options.update(template_name='freeform', instruct=ip_instruction(voice.ip))
+    return options
+
+
+def design_options(description: str, language: str) -> dict:
+    """A voice made from `description`, for a described voice's anchor."""
+    return {'template_name': 'voice_design', 'instruct': description, 'language': language,
+            'zero_speaker_embedding': 'true'}
+
+
+def clone_options(transcript: str, language: str, settings: dict) -> dict:
+    """A line in the voice of the clip that goes with it.
+
+    With its transcript, the line continues from the clip, which comes
+    closest to the speaker; without it, or under an emotion or speed control,
+    it takes the speaker's timbre only.
+    """
+    task, controls = controls_for(settings)
+    options = {'language': language}
+    if task:
+        options['template_name'] = task.lower()
+        options.update(controls)
+    else:
+        options['template_name'] = 'tts'
+        if transcript:
+            options['reference_text'] = transcript
+    return options
 
 
 def manifest_voices() -> list[dict]:

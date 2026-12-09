@@ -15,5 +15,6 @@ add-on, because CPython itself is linked against them:
       these files with an application here:
       https://learn.microsoft.com/cpp/windows/universal-crt-deployment
 
-The Whistle engine (libneedle3.dll) needs only the Universal C Runtime.
+audio.cpp (audiocpp.dll and the ggml DLLs) links its C runtime statically and
+needs none of these files.
 THIRD_PARTY_LICENSES/README.md lists each of these files in this archive.

@@ -1,0 +1,50 @@
+Haiku commits every block malloc hands out, while Linux and macOS commit
+only the pages a program writes to. ggml asks ggml_aligned_malloc for large
+blocks it never fills: each context's buffer is sized for the largest graph
+it might build. KittenTTS 2's decoder and tokenizer ask for several hundred
+MB each, so on Haiku the reservations alone ran out of memory (a 1396 MB
+block refused with about 2.8 GB free). On Haiku the blocks are mapped with
+MAP_NORESERVE instead, which Haiku leaves uncommitted, and unmapped on free
+(ggml_aligned_free already gets the size, as macOS's vm_deallocate needs).
+
+--- a/external/ggml/src/ggml.c	2026-11-28 22:06:16.460267874 -0300
++++ b/external/ggml/src/ggml.c	2026-11-28 22:06:28.520162847 -0300
+@@ -22,6 +22,9 @@
+ 
+ #include <assert.h>
+ #include <errno.h>
++#if defined(__HAIKU__)
++#include <sys/mman.h>
++#endif
+ #include <time.h>
+ #include <math.h>
+ #include <stdlib.h>
+@@ -363,6 +366,17 @@
+             result = EFAULT;
+             break;
+     }
++  #elif defined(__HAIKU__)
++    // Haiku commits all of a malloc'd block at once, and ggml asks for large
++    // ones it never fills (a context's metadata buffer is sized for the
++    // biggest graph). Mapped with MAP_NORESERVE, only the pages written to
++    // take memory, as on systems that overcommit. Page-aligned, so aligned.
++    GGML_UNUSED(alignment);
++    aligned_memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    int result = aligned_memory == MAP_FAILED ? ENOMEM : 0;
++    if (result != 0) {
++        aligned_memory = NULL;
++    }
+   #else
+     int result = posix_memalign(&aligned_memory, alignment, size);
+   #endif
+@@ -396,6 +410,10 @@
+     if (ptr != NULL) {
+         vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)ptr, size);
+     }
++#elif defined(__HAIKU__)
++    if (ptr != NULL) {
++        munmap(ptr, size);
++    }
+ #else
+     free(ptr);
+ #endif

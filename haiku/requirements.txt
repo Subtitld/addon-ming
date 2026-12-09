@@ -1,0 +1,8 @@
+# Pure-Python packages the Haiku zip carries in bin/lib (tools/build_haiku.py):
+# inflect, which spells out English numbers (ming_addon/number_en.py), and
+# what it needs.
+inflect==7.6.0
+jaraco.functools==4.6.0
+more-itertools==11.2.1
+typeguard==4.7.0
+typing-extensions==4.16.0
