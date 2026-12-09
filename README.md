@@ -5,7 +5,9 @@ Text-to-speech for [Subtitld](https://subtitld.org) dubbing with inclusionAI's
 English, Japanese, Korean, German, French and Spanish at 44.1 kHz, in the
 speaker's own voice cloned from the video, in one of the model's built-in
 voices, or in a voice made from a description, with emotion and speed
-controls. MIT, the model weights included.
+controls. MIT, the model weights included. The model runs on the CPU in
+[audio.cpp](https://github.com/0xShug0/audio.cpp), on Linux, macOS, Windows
+and Haiku.
 
 ## Voices
 
@@ -45,17 +47,15 @@ other language is read as English.
 
 ## What it needs
 
-- **Disk:** about 3.4 GB. The model, 2.99 GB, downloads from Hugging Face on
-  the first synthesis, at a pinned revision, each file checked by sha256,
-  into Subtitld's model cache. An interrupted download resumes. `HF_ENDPOINT`
-  points it at a mirror; `MING_MODEL_DIR` at a folder that already holds the
-  files.
-- **Memory:** about 5 GB free. With less the add-on still runs, but far
-  slower.
-- **Time:** on a CPU each second of speech takes about four to five seconds to
-  make (Intel Core i7-13700T, 8 performance cores). The add-on runs on the
-  CPU; the Apple GPU can be chosen but has not been tried, and this build does
-  not use NVIDIA GPUs.
+- **Disk:** about 2 GB. The model, 1.74 GB (audio.cpp's 8-bit GGUF of
+  Ming-3.0-tts-0.5B), downloads from Hugging Face on the first synthesis, at
+  a pinned revision, checked by sha256, into Subtitld's model cache. An
+  interrupted download resumes. `HF_ENDPOINT` points it at a mirror.
+- **Memory:** about 2 GB free (1.5 GB for a built-in or described voice,
+  2 GB when cloning). 26.10.1 on PyTorch needed about 5 GB.
+- **Time:** on a CPU each second of speech takes three to five seconds to
+  make (Intel Core i7-13700T, 8 threads), about what 26.10.1 took on PyTorch.
+  It runs on the CPU only.
 
 After the download nothing leaves the machine.
 
@@ -63,68 +63,72 @@ After the download nothing leaves the machine.
 
 | Setting | Default | |
 |---|---|---|
-| Inference device | Automatic | the CPU; the Apple GPU (MPS) untested |
-| CPU threads | 0 | the performance cores on a CPU that has efficiency cores too, else one per core |
+| CPU threads | 0 | the performance cores on a CPU that has efficiency cores too, else one per core, at most 8 |
 | Emotion | As the voice speaks | see Voices |
 | Speed, Pitch, Volume | Normal | see Voices |
 | Voice description | | for *Voice you describe* |
 | Fallback reference clip / transcript | | for the cloned voice when Subtitld has no clip to send |
 | Clone the timbre only | off | see Voices |
 
+## Since 26.12.1: audio.cpp instead of PyTorch
+
+Up to 26.10.1 the add-on ran Ming-3.0-tts's own Python code on PyTorch.
+26.12.1 runs it in audio.cpp, which needs no Python machine-learning stack,
+so the add-on is far smaller and runs on Haiku too. What that changes:
+
+- **The model is downloaded again**, 1.74 GB instead of 2.99 GB. Once it is
+  in place, the add-on deletes what 26.10.1 downloaded from its folder of
+  Subtitld's model cache (`ming/Ming-3.0-tts-0.5B/`, and the described
+  voices it made, `ming/anchors/`).
+- **Described voices are made anew**: the same description and speaker give
+  a different voice than in 26.10.1, so a dub begun with 26.10.1 and
+  finished with 26.12.1 changes voice halfway. Cloned and built-in voices
+  are the same speakers, though no line comes out exactly as before.
+- **The Inference device setting is gone**: the add-on runs on the CPU. The
+  Apple GPU (MPS) was a choice before, never tried.
+- **`MING_MODEL_DIR`**, which pointed the add-on at a folder holding the
+  PyTorch checkpoint, is gone too.
+- Long lines are split by audio.cpp's own chunker (50 characters a piece in
+  Chinese, Japanese and Korean, 300 otherwise) instead of upstream's.
+
 ## Building
 
-Python 3.10 to 3.12.
+Python 3.10 or newer, CMake, Ninja and a C++ compiler. tools/build_native.py
+checks out audio.cpp at a pinned commit (0.9.5), applies
+`tools/patches/audiocpp-step-callback.patch` (a callback before each
+generated step: progress, and a cancel that stops a line between two steps),
+and builds its C library with only Ming 3.0 TTS in.
 
 ```bash
-# Linux and Windows: the CPU build of PyTorch
-pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.1 torchaudio==2.11.0
-pip install -c constraints.txt -e '.[build,dev]'
+pip install -e '.[build,dev]'
+python tools/build_native.py
 pytest
 pyinstaller pyinstaller.spec --noconfirm
 dist/ming-addon/ming-addon --self-test
 ```
 
-The release workflow builds, proves and publishes every platform on a tag
-`v<version>` matching `manifest.json`. To run its Linux build locally, as
-GitHub runs it, use [act](https://github.com/nektos/act):
+Linux: `tools/build_linux.sh` builds the native libraries, the frozen add-on
+and its archive in an AlmaLinux 8 container (glibc 2.28), and
+`tools/test_archive.sh almalinux:8` runs `tests/test_installed.py` against the
+archive in a clean container (`MING_TEST_MODELS_DIR` holding the model makes
+it speak, clone and cancel for real). Haiku: on Haiku, `tools/build_native.py`
+applies `tools/patches/haiku/` too (it refuses to build there without them),
+and `tools/build_haiku.py` makes the zip, which runs on HaikuPorts' Python
+3.14 with inflect from `haiku/requirements.txt`.
 
-```bash
-act workflow_dispatch -W .github/workflows/release.yml --input targets=linux-x86_64 \
-  -P ubuntu-22.04=catthehacker/ubuntu:act-22.04 --artifact-server-path /tmp/artifacts
-```
-
-A manual run on GitHub can build only some platforms (`targets`).
-`tools/collect_licences.py` fails the build when a native file in the bundle has
-no notice. The Linux archive carries numpy's libquadmath (LGPL-2.1), so the
-release attaches its complete source, built by `tools/build_libquadmath_source.py`.
-
-## How it runs the model
-
-Upstream has no package to install; it runs from a checkout. The add-on
-carries the inference code for the 0.5B model in `ming_addon/ming/`, with
-the changes listed in `ming_addon/ming/README.md`. Two matter beyond
-packaging:
-
-- Upstream passes the language model a one-column attention mask on every
-  decoding step. The transformers version it pins ignored it; current
-  transformers pads it to the cache length and hides the whole prompt, which
-  turns the speech into noise. The add-on passes none.
-- The checkpoint is bfloat16 and upstream runs it under CUDA's autocast. On a
-  CPU without native bfloat16 the audio decoder is then some 100 times
-  slower, so the flow head and the decoder are loaded as float32, while the
-  language model and the audio encoder, which lose little, stay bfloat16:
-  4.5 GB in all. The model is built on PyTorch's `meta` device and takes each
-  tensor as it is cast, so no second copy is made. See `ming_addon/engine.py`.
-
-Upstream's FST text normaliser needs pynini, which has no Windows or macOS
-wheels. The add-on spells out English numbers with upstream's own
-inflect-based rules instead; Chinese digits the model reads as they are.
+The release workflow builds, proves and publishes Linux, macOS and Windows on
+a tag `v<version>` matching `manifest.json`; a manual run can build only some
+platforms (`targets`). The Haiku zip is built on Haiku and attached by hand.
+`tools/assemble_licences.py` fails the build when a native file in the bundle
+has no notice.
 
 ## Licence
 
 The add-on is Apache-2.0. Ming-3.0-tts's code and the Ming-3.0-tts-0.5B
-weights are MIT (inclusionAI, Ant Group). Each archive carries
-`THIRD_PARTY_LICENSES/` with the licence of everything frozen into it.
+weights, and audio.cpp's GGUF of them, are MIT (inclusionAI, Ant Group); the
+add-on carries one file of upstream's code, `ming_addon/number_en.py`.
+audio.cpp is Apache-2.0. Each archive carries `THIRD_PARTY_LICENSES/` with the
+licence of everything in it.
 
 Voice cloning makes speech that sounds like a real person. Clone voices you
 have the right to use, and say that a dub is synthetic where it matters.

@@ -1,4 +1,4 @@
-"""The weights download: pinned files, resumed after an interruption, refused when they do not check out.
+"""The downloader against a local HTTP server: checks, resumes and cancels.
 
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
@@ -7,135 +7,120 @@ SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
 import hashlib
+import http.server
+import sys
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
-from ming_addon import engine
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
 
-FILES = {'config.json': b'{"architecture": "ming"}', 'model.safetensors': bytes(range(256)) * 400}
+from ming_addon import download  # noqa: E402
+
+PAYLOAD = bytes(range(256)) * 4096  # 1 MiB
+REPO = 'audio-cpp/Ming-3.0-TTS-0.5B-GGUF'
+REVISION = 'a' * 40
 
 
-class _Hub(BaseHTTPRequestHandler):
-    served: dict[str, bytes] = {}
-    ignore_range = False
-    requests: list[tuple[str, str | None]] = []
+class _Handler(http.server.BaseHTTPRequestHandler):
+    requests: list[tuple[str, str]] = []
+    honour_ranges = True
 
     def do_GET(self):  # noqa: N802
-        name = self.path.rsplit('/', 1)[-1]
-        data = self.served.get(name)
-        self.requests.append((name, self.headers.get('Range')))
-        if data is None or f'/resolve/{engine.MODEL_REVISION}/' not in self.path:
-            self.send_error(404)
-            return
-        start = 0
-        wanted = self.headers.get('Range')
-        if wanted and not self.ignore_range:
-            start = int(wanted.split('=', 1)[1].split('-', 1)[0])
+        wanted = self.headers.get('Range') or ''
+        type(self).requests.append((self.path, wanted))
+        start, end = 0, len(PAYLOAD) - 1
+        if wanted and self.honour_ranges:
+            low, _, high = wanted.split('=')[1].partition('-')
+            start, end = int(low), int(high) if high else len(PAYLOAD) - 1
             self.send_response(206)
-            self.send_header('Content-Range', f'bytes {start}-{len(data) - 1}/{len(data)}')
         else:
             self.send_response(200)
-        body = data[start:]
+        body = PAYLOAD[start:end + 1]
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *args):
+    def log_message(self, *_args):
         pass
 
 
-@pytest.fixture
-def hub(monkeypatch, tmp_path):
-    _Hub.served = dict(FILES)
-    _Hub.ignore_range = False
-    _Hub.requests = []
-    server = ThreadingHTTPServer(('127.0.0.1', 0), _Hub)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv('HF_ENDPOINT', f'http://127.0.0.1:{server.server_address[1]}')
-    monkeypatch.delenv('MING_MODEL_DIR', raising=False)
-    monkeypatch.setattr(engine, 'MODEL_FILES', tuple(
-        (name, len(data), hashlib.sha256(data).hexdigest()) for name, data in FILES.items()))
-    yield tmp_path / 'Ming-3.0-tts-0.5B'
-    server.shutdown()
-
-
-def _never():
-    return False
-
-
-def test_downloads_every_file_and_remembers_it_checked_out(hub):
-    seen = []
-    engine.ensure_weights(hub, lambda done, total: seen.append((done, total)), _never)
-    for name, data in FILES.items():
-        assert (hub / name).read_bytes() == data
-    assert engine.weights_present(hub)
-    total = sum(len(d) for d in FILES.values())
-    assert seen[-1] == (total, total)
-    assert [done for done, _ in seen] == sorted(done for done, _ in seen)
-
-    _Hub.requests.clear()
-    engine.ensure_weights(hub, lambda *a: None, _never)
-    assert _Hub.requests == []  # nothing fetched again
-
-
-def test_an_interrupted_download_resumes(hub):
-    hub.mkdir(parents=True)
-    data = FILES['model.safetensors']
-    (hub / 'model.safetensors.part').write_bytes(data[:30000])
-    assert engine.missing_bytes(hub) == len(FILES['config.json']) + len(data) - 30000
-    engine.ensure_weights(hub, lambda *a: None, _never)
-    assert (hub / 'model.safetensors').read_bytes() == data
-    assert ('model.safetensors', 'bytes=30000-') in _Hub.requests
-
-
-def test_a_server_ignoring_the_range_still_gives_the_whole_file(hub):
-    hub.mkdir(parents=True)
-    (hub / 'model.safetensors.part').write_bytes(FILES['model.safetensors'][:500])
-    _Hub.ignore_range = True
-    engine.ensure_weights(hub, lambda *a: None, _never)
-    assert (hub / 'model.safetensors').read_bytes() == FILES['model.safetensors']
-
-
-def test_a_file_that_does_not_match_its_sha256_is_discarded(hub):
-    _Hub.served['model.safetensors'] = bytes(len(FILES['model.safetensors']))
-    with pytest.raises(engine.DownloadError, match='sha256'):
-        engine.ensure_weights(hub, lambda *a: None, _never)
-    assert not (hub / 'model.safetensors').exists()
-    assert not (hub / 'model.safetensors.part').exists()
-    assert not engine.weights_present(hub)
-
-
-def test_a_missing_file_on_the_server_is_an_error(hub):
-    del _Hub.served['config.json']
-    with pytest.raises(engine.DownloadError, match='HTTP 404'):
-        engine.ensure_weights(hub, lambda *a: None, _never)
-
-
-def test_cancel_keeps_what_was_downloaded(hub):
-    calls = []
-
-    def cancel():
-        calls.append(1)
-        return len(calls) > 3
-
-    with pytest.raises(engine.Cancelled):
-        engine.ensure_weights(hub, lambda *a: None, cancel)
-    assert not engine.weights_present(hub)
-
-
-def test_a_folder_given_by_the_user_is_used_as_it_is(monkeypatch, tmp_path):
-    monkeypatch.setenv('MING_MODEL_DIR', str(tmp_path))
-    assert engine.model_dir() == tmp_path
-    with pytest.raises(engine.DownloadError, match='lacks'):
-        engine.ensure_weights(tmp_path, lambda *a: None, _never)
-    for name, _size, _sha in engine.MODEL_FILES:
-        (tmp_path / name).write_bytes(b'x')
-    assert engine.weights_present(tmp_path)
-
-
-def test_the_weights_go_to_the_hosts_model_cache(monkeypatch, tmp_path):
-    monkeypatch.delenv('MING_MODEL_DIR', raising=False)
+@pytest.fixture()
+def server(monkeypatch, tmp_path):
+    httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv('HF_ENDPOINT', f'http://127.0.0.1:{httpd.server_address[1]}')
     monkeypatch.setenv('SUBTITLD_MODELS_DIR', str(tmp_path))
-    assert engine.model_dir() == tmp_path / 'ming' / 'Ming-3.0-tts-0.5B'
+    _Handler.requests = []
+    _Handler.honour_ranges = True
+    yield httpd
+    httpd.shutdown()
+
+
+def _pin(sha256: str | None = None) -> dict:
+    return {'path': 'ming-3.0-tts-0.5b-q8_0.gguf', 'size': len(PAYLOAD),
+            'sha256': sha256 or hashlib.sha256(PAYLOAD).hexdigest()}
+
+
+def _ensure(pins, cancel=lambda: False, progress=lambda *_: None):
+    download.ensure(pins, REPO, REVISION, progress, cancel)
+
+
+def test_downloads_checks_and_stamps(server, tmp_path):
+    pin = _pin()
+    seen = []
+    _ensure([pin], progress=lambda done, total: seen.append((done, total)))
+    path = download.local_path(pin, REVISION)
+    assert path == tmp_path / 'ming' / REVISION / 'ming-3.0-tts-0.5b-q8_0.gguf'
+    assert path.read_bytes() == PAYLOAD
+    assert download.is_present(pin, REVISION)
+    assert seen[-1] == (len(PAYLOAD), len(PAYLOAD))
+    assert _Handler.requests == [(f'/{REPO}/resolve/{REVISION}/ming-3.0-tts-0.5b-q8_0.gguf', '')]
+    _ensure([pin])  # present now: nothing is fetched again
+    assert len(_Handler.requests) == 1
+
+
+def test_resumes_from_the_part_file(server):
+    pin = _pin()
+    part = download.local_path(pin, REVISION).with_name('ming-3.0-tts-0.5b-q8_0.gguf.part')
+    part.parent.mkdir(parents=True)
+    part.write_bytes(PAYLOAD[:1000])
+    _ensure([pin])
+    assert _Handler.requests[0][1] == f'bytes=1000-{len(PAYLOAD) - 1}'
+    assert download.local_path(pin, REVISION).read_bytes() == PAYLOAD
+
+
+def test_a_wrong_sha256_discards_the_file(server):
+    pin = _pin(sha256='0' * 64)
+    with pytest.raises(download.DownloadError, match='sha256'):
+        _ensure([pin])
+    path = download.local_path(pin, REVISION)
+    assert not path.exists() and not path.with_name(path.name + '.part').exists()
+
+
+def test_a_cancel_stops_the_download(server):
+    pin = _pin()
+    with pytest.raises(download.Cancelled):
+        _ensure([pin], cancel=lambda: True)
+    assert not download.is_present(pin, REVISION)
+
+
+def test_a_file_without_its_stamp_is_checked_not_fetched(server):
+    pin = _pin()
+    path = download.local_path(pin, REVISION)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(PAYLOAD)
+    assert not download.is_present(pin, REVISION)
+    _ensure([pin])
+    assert download.is_present(pin, REVISION)
+    assert _Handler.requests == []
+
+
+def test_an_unreachable_server_is_a_download_error(monkeypatch, tmp_path):
+    monkeypatch.setenv('HF_ENDPOINT', 'http://127.0.0.1:9')  # discard port: nothing listens
+    monkeypatch.setenv('SUBTITLD_MODELS_DIR', str(tmp_path))
+    with pytest.raises(download.DownloadError):
+        _ensure([_pin()])

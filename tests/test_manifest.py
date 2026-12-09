@@ -12,7 +12,6 @@ from pathlib import Path
 
 from ming_addon import __version__, engine, voices
 from ming_addon import __main__ as addon
-from ming_addon.ming import tts_tasks
 
 REPO = Path(__file__).resolve().parents[1]
 MANIFEST = json.loads((REPO / 'manifest.json').read_text(encoding='utf-8'))
@@ -39,12 +38,20 @@ def test_voices_and_languages_match_the_code():
             assert bool(voice.ip) != bool(voice.description), voice.id
 
 
+# audio.cpp's model spec for ming3_tts (model_specs/ming3_tts.json at v0.9.5),
+# and upstream's tts_tasks.EMOTION_VALUES.
+SPEC_LANGUAGES = {'zh', 'en', 'ja', 'ko', 'de', 'fr', 'es'}
+SPEC_SPEEDS = {'慢速', '中速', '快速'}
+SPEC_LEVELS = {'低', '中', '高'}
+UPSTREAM_EMOTIONS = {'高兴', '悲伤', '愤怒', '恐惧', '厌恶', '惊讶', '中性'}
+
+
 def test_languages_and_controls_are_the_models_own():
-    assert set(voices.LANGUAGES) == {'zh', 'en'} | set(tts_tasks.MULTILINGUAL_LANGUAGE_IDS)
+    assert set(voices.LANGUAGES) == SPEC_LANGUAGES
     assert set(voices.ANCHORS) == set(voices.LANGUAGES)
-    assert set(voices.EMOTIONS.values()) == set(tts_tasks.EMOTION_VALUES)
-    assert set(voices.SPEEDS.values()) == set(tts_tasks.BASIC_ATTRIBUTE_VALUES['speed'])
-    assert set(voices.LEVELS.values()) == set(tts_tasks.BASIC_ATTRIBUTE_VALUES['pitch'])
+    assert set(voices.EMOTIONS.values()) == UPSTREAM_EMOTIONS
+    assert set(voices.SPEEDS.values()) == SPEC_SPEEDS
+    assert set(voices.LEVELS.values()) == SPEC_LEVELS
     assert voices.target_language('ko-KR') == 'ko'
     assert voices.target_language('pt') == 'en'
     assert voices.target_language('') == 'en'
@@ -53,6 +60,7 @@ def test_languages_and_controls_are_the_models_own():
 def test_every_setting_the_code_reads_is_declared():
     read = set(addon._options())
     assert read <= set(FIELDS)
+    assert 'device' not in FIELDS  # CPU only since 26.12.1
     assert 'skip_ref_text' in FIELDS  # read by the host, not the add-on
     assert FIELDS['skip_ref_text']['type'] == 'bool'
 
@@ -82,13 +90,33 @@ def test_the_code_clamps_threads_to_the_declared_range(monkeypatch):
     assert addon._options()['threads'] == field['min']
 
 
-def test_the_model_entry_is_the_pinned_revision():
-    model = MANIFEST['models'][0]
-    assert model['repo'] == engine.MODEL_REPO
-    assert model['revision'] == engine.MODEL_REVISION
-    assert model['size_mb'] == round(engine.MODEL_BYTES / 2**20)
-    assert model['bundled'] is False
+def test_the_model_entry_is_the_pinned_gguf():
+    model, = MANIFEST['models']
+    assert model['repo'] == engine.pins()['repo'] == 'audio-cpp/Ming-3.0-TTS-0.5B-GGUF'
+    assert model['revision'] == engine.revision() and re.fullmatch(r'[0-9a-f]{40}', engine.revision())
+    pin = engine.pin()
+    assert pin['path'].endswith('.gguf') and re.fullmatch(r'[0-9a-f]{64}', pin['sha256'])
+    assert model['size_mb'] == round(pin['size'] / 2**20)
+    assert model['bundled'] is False and model['license'] == 'MIT'
     assert MANIFEST['disk_required_mb'] > model['size_mb']
+
+
+def test_built_in_voices_go_to_audiocpp_as_it_takes_them():
+    for voice in voices.VOICES:
+        if not voice.ip:
+            continue
+        options = voices.built_in_options(voice, 'en')
+        assert options['zero_speaker_embedding'] == 'true'
+        if voice.ip in voices.AUDIOCPP_IP_VOICES:
+            assert options['template_name'] == 'ip' and options['voice_id'] == voice.ip
+        else:
+            assert options['template_name'] == 'freeform' and f'"IP": "{voice.ip}"' in options['instruct']
+
+
+def test_platforms_and_the_haiku_package():
+    assert MANIFEST['platforms'] == ['linux', 'macos', 'windows', 'haiku']
+    assert MANIFEST['haiku_packages'] == ['python3.14']
+    assert MANIFEST['compute'] == 'cpu'
 
 
 def test_cpu_lists_parse():

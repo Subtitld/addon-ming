@@ -1,4 +1,4 @@
-"""Shared fixtures: the request handler with a stand-in for the model.
+"""Shared fixtures: the request handler with a stand-in for audio.cpp.
 
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
@@ -6,72 +6,91 @@ SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
 
+import array
+import math
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ming_addon import __main__ as addon  # noqa: E402
-from ming_addon import audio, engine  # noqa: E402
+try:
+    from ming_addon import __main__ as addon  # noqa: E402
+    from ming_addon import engine  # noqa: E402
+except ImportError:
+    # tools/test_archive.sh runs only tests/test_installed.py, which drives the
+    # frozen binary, with a Python that has pytest and nothing else (no inflect).
+    addon = engine = None
 
-SETTINGS = ('VOICE_DESCRIPTION', 'VOICE_REF_AUDIO', 'VOICE_REF_TEXT', 'MODEL_DIR', 'THREADS',
-            'EMOTION', 'SPEED', 'PITCH', 'VOLUME', 'DEVICE')
+SETTINGS = ('VOICE_DESCRIPTION', 'VOICE_REF_AUDIO', 'VOICE_REF_TEXT', 'THREADS',
+            'EMOTION', 'SPEED', 'PITCH', 'VOLUME')
+
+
+def pytest_configure(config):
+    # Also declared in pyproject.toml, which tools/test_archive.sh does not mount.
+    config.addinivalue_line('markers', 'weights: needs the 1.74 GB Ming-3.0-tts GGUF (local runs only)')
 
 
 class FakeModel:
-    """Records each synthesis request and returns a short tone; runs the step callback like the real loop."""
+    """Stands in for audio.cpp: records each line's text, request options and
+    clip, runs the step callback like the real loop, and returns a 1 s tone."""
 
     def __init__(self):
         self.calls: list[dict] = []
-        self.loads = 0
+        self.loads: list[int] = []
         self.steps = 8
 
-    def load(self, folder, device, threads=0, lean=True):
-        self.loads += 1
-        return engine.Loaded(tts=None, device=device, sample_rate=44100)
+    def loaded(self, threads=0):
+        threads = threads or 4
+        if not self.loads or self.loads[-1] != threads:
+            self.loads.append(threads)
+        engine._loaded = engine.Loaded(lib=None, registry=None, model=None, session=None, threads=threads)
+        return engine._loaded
 
-    def synthesize(self, loaded, *, seed=None, on_step=None, **request):
-        self.calls.append(dict(request, seed=seed))
-        for _ in range(self.steps):
+    def speak(self, model, text, options, *, reference=None, on_step=None):
+        call = dict(options, text=text)
+        if reference is not None:
+            call['reference'] = (reference.frames, reference.rate, reference.channels)
+        self.calls.append(call)
+        for index in range(self.steps):
             if on_step is not None:
-                on_step()
-        return (0.25 * np.sin(np.arange(4410) / 10.0)).astype(np.float32)
+                on_step(index)
+        return array.array('f', (0.25 * math.sin(i / 10.0) for i in range(44100)))
 
 
 @pytest.fixture
-def run(monkeypatch, tmp_path):
-    """run(params) -> (frames, fake): one tts.synthesize request through the handler."""
-    frames: list[dict] = []
-    fake = FakeModel()
-    monkeypatch.setattr(addon, '_emit', frames.append)
-    monkeypatch.setattr(addon, '_loaded', None)
-    monkeypatch.setattr(engine, 'weights_present', lambda folder: True)
-    monkeypatch.setattr(engine, 'load', fake.load)
-    monkeypatch.setattr(engine, 'synthesize', fake.synthesize)
-    monkeypatch.setattr(engine, 'resolve_device', lambda choice: 'cpu')
+def fake(monkeypatch, tmp_path):
+    model = FakeModel()
+    monkeypatch.setattr(engine, '_loaded', None)
+    monkeypatch.setattr(engine, 'model_present', lambda: True)
+    monkeypatch.setattr(engine, 'loaded', model.loaded)
+    monkeypatch.setattr(engine, 'speak', model.speak)
     monkeypatch.setenv('SUBTITLD_MODELS_DIR', str(tmp_path / 'models'))
     monkeypatch.setenv('SUBTITLD_TEMP_DIR', str(tmp_path))
     for name in SETTINGS:
         monkeypatch.delenv(f'MING_{name}', raising=False)
+    return model
+
+
+@pytest.fixture
+def run(fake, monkeypatch):
+    """run(params) -> (frames, fake): one tts.synthesize request through the handler."""
+    frames: list[dict] = []
+    monkeypatch.setattr(addon, '_emit', frames.append)
 
     def _run(params: dict, cancel_at_step: int | None = None):
         state = addon._Request('req-1')
         if cancel_at_step is not None:
-            original = fake.synthesize
+            original = fake.speak
 
-            def cancelling(loaded, *, on_step=None, **kwargs):
-                count = [0]
-
-                def step():
-                    if count[0] == cancel_at_step:
+            def cancelling(model, text, options, *, on_step=None, **kwargs):
+                def step(index):
+                    if index == cancel_at_step:
                         state.cancel.set()
-                    count[0] += 1
-                    on_step()
-                return original(loaded, on_step=step, **kwargs)
-            monkeypatch.setattr(engine, 'synthesize', cancelling)
+                    on_step(index)
+                return original(model, text, options, on_step=step, **kwargs)
+            monkeypatch.setattr(engine, 'speak', cancelling)
         frames.clear()
         addon._handle_synthesize(state, params)
         return list(frames), fake
@@ -80,7 +99,7 @@ def run(monkeypatch, tmp_path):
 
 @pytest.fixture
 def reference(tmp_path):
-    """A one-second WAV standing in for the speaker's clip."""
+    """A one-second 16 kHz WAV standing in for the speaker's clip."""
     path = tmp_path / 'speaker.wav'
-    audio.write_wav(path, np.zeros(16000, dtype=np.float32), 16000)
+    engine.write_pcm16(path, array.array('f', (0.3 * math.sin(i / 7.0) for i in range(16000))), 16000)
     return str(path)
