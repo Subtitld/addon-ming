@@ -21,16 +21,20 @@ build/assets/ goes where a run from source finds it, next to the package, so
 the add-on needs no Haiku case to find audio.cpp.
 
 audio.cpp is built on Haiku, so this runs there (the build VM), not in the
-release workflow:
+release workflow. Haiku's Python has no pip there, so the wheels are
+downloaded elsewhere and handed over with --wheels:
 
-    python3.14 tools/build_native.py
-    python3.14 tools/build_haiku.py
+    pip download --no-deps --only-binary :all: --platform any --implementation py \
+        -r haiku/requirements.txt -d wheels/        # anywhere with pip
+    python3.14 tools/build_native.py               # on Haiku
+    python3.14 tools/build_haiku.py --wheels wheels/
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import stat
 import subprocess
@@ -99,9 +103,49 @@ def _zip(folder: Path, archive: Path) -> None:
                 zf.write(path, path.relative_to(folder).as_posix())
 
 
+def _key(name: str) -> str:
+    return re.sub(r'[-_.]+', '_', name).lower()
+
+
+def _wanted(requirements: Path) -> dict[str, str]:
+    """{normalised name: version} from haiku/requirements.txt; '' for an entry pinned by URL."""
+    wanted = {}
+    for line in requirements.read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if ' @ ' in line:
+            wanted[_key(line.split(' @ ', 1)[0])] = ''
+        else:
+            name, version = line.split('==', 1)
+            wanted[_key(name)] = version.strip()
+    return wanted
+
+
+def _unpack_wheels(folder: Path, requirements: Path, lib: Path) -> None:
+    """Unpack exactly the pure-Python wheels haiku/requirements.txt names, at its versions."""
+    wanted = _wanted(requirements)
+    found = {}
+    for wheel in sorted(folder.glob('*.whl')):
+        name, version = wheel.name.split('-')[:2]
+        key = _key(name)
+        if key not in wanted or (wanted[key] and wanted[key] != version):
+            continue
+        if not wheel.name.endswith('-none-any.whl'):
+            raise SystemExit(f'FATAL: {wheel.name} is not a pure-Python wheel')
+        found[key] = wheel
+    missing = sorted(set(wanted) - set(found))
+    if missing:
+        raise SystemExit(f'FATAL: {folder} lacks the wheels of {", ".join(missing)}')
+    for wheel in found.values():
+        with zipfile.ZipFile(wheel) as zf:
+            zf.extractall(lib)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--out', type=Path, default=ROOT, help='where the zip goes (default: repo root)')
+    parser.add_argument('--wheels', type=Path, help='the wheels of haiku/requirements.txt, downloaded elsewhere')
     args = parser.parse_args(argv)
 
     manifest = json.loads((ROOT / 'manifest.json').read_text(encoding='utf-8'))
@@ -124,7 +168,9 @@ def main(argv: list[str] | None = None) -> int:
 
     requirements = ROOT / 'haiku' / 'requirements.txt'
     (bundle / 'lib').mkdir()
-    if requirements.is_file():
+    if args.wheels:
+        _unpack_wheels(args.wheels, requirements, bundle / 'lib')
+    elif requirements.is_file():
         # Pure-Python wheels only: anything with native code must be a Haiku
         # package, built for Haiku, not a wheel built for another system.
         subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', '--no-deps',
